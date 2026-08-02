@@ -112,3 +112,209 @@ create trigger tasks_touch before update on public.tasks
 drop trigger if exists overlay_settings_touch on public.overlay_settings;
 create trigger overlay_settings_touch before update on public.overlay_settings
   for each row execute function public.touch_updated_at();
+
+-- ###########################################################################
+-- v0.2 — history, wallpapers, devices
+-- ###########################################################################
+
+-- ---------------------------------------------------------------------------
+-- devices — registered Kian clients, so history can say *where* something
+-- happened ("completed on iPhone", "wallpaper set on MacBook Pro")
+-- ---------------------------------------------------------------------------
+create table if not exists public.devices (
+  id          uuid primary key default gen_random_uuid(),
+  user_id     uuid not null references public.users (id) on delete cascade,
+  kind        text not null check (kind in ('macos', 'ios', 'web', 'shortcuts')),
+  name        text not null,
+  model       text,
+  last_seen_at timestamptz,
+  created_at  timestamptz not null default now()
+);
+
+create index if not exists devices_user_idx on public.devices (user_id, kind);
+
+-- ---------------------------------------------------------------------------
+-- task_events — the durable trail behind the history/calendar view
+--
+-- `title_snapshot` is deliberate: it records the title as it was at the moment
+-- of the event, so a deleted task still renders correctly in history instead of
+-- collapsing to a dangling reference.
+-- ---------------------------------------------------------------------------
+create table if not exists public.task_events (
+  id             bigserial primary key,
+  user_id        uuid not null references public.users (id) on delete cascade,
+  -- nulled rather than cascaded, so history survives the task being deleted
+  task_id        uuid references public.tasks (id) on delete set null,
+  action         text not null check (
+                   action in ('created', 'completed', 'reopened', 'updated', 'deleted', 'reordered')
+                 ),
+  title_snapshot text not null,
+  source         text not null default 'api'
+                 check (source in ('api', 'web', 'macos', 'ios', 'shortcuts', 'voice')),
+  device_id      uuid references public.devices (id) on delete set null,
+  detail         jsonb not null default '{}'::jsonb,
+  occurred_at    timestamptz not null default now()
+);
+
+create index if not exists task_events_user_time_idx
+  on public.task_events (user_id, occurred_at desc);
+create index if not exists task_events_day_idx
+  on public.task_events (user_id, (occurred_at::date));
+create index if not exists task_events_task_idx on public.task_events (task_id);
+
+-- ---------------------------------------------------------------------------
+-- Record task mutations automatically.
+--
+-- Doing this in triggers rather than the API layer means the trail is complete
+-- no matter which client wrote the row — a macOS agent or a Shortcut that
+-- forgets to log can't leave a hole in the user's history.
+--
+-- `kian.source` is an optional per-transaction GUC. Callers that know their
+-- origin can `set local kian.source = 'ios'`; everything else defaults to 'api'.
+-- ---------------------------------------------------------------------------
+create or replace function public.record_task_event()
+returns trigger
+language plpgsql
+as $$
+declare
+  src text := coalesce(nullif(current_setting('kian.source', true), ''), 'api');
+  act text;
+begin
+  if (tg_op = 'INSERT') then
+    insert into public.task_events (user_id, task_id, action, title_snapshot, source)
+    values (new.user_id, new.id, 'created', new.title, src);
+    return new;
+
+  elsif (tg_op = 'DELETE') then
+    insert into public.task_events (user_id, task_id, action, title_snapshot, source)
+    values (old.user_id, old.id, 'deleted', old.title, src);
+    return old;
+
+  else
+    -- Completion changes are the interesting signal; title edits come next.
+    if (new.completed is distinct from old.completed) then
+      act := case when new.completed then 'completed' else 'reopened' end;
+    elsif (new.title is distinct from old.title) then
+      act := 'updated';
+    elsif (new.position is distinct from old.position) then
+      -- Reordering fires constantly during drag; not worth a history row.
+      return new;
+    else
+      return new;
+    end if;
+
+    insert into public.task_events (user_id, task_id, action, title_snapshot, source, detail)
+    values (
+      new.user_id, new.id, act, new.title, src,
+      case when act = 'updated'
+           then jsonb_build_object('from', old.title, 'to', new.title)
+           else '{}'::jsonb end
+    );
+    return new;
+  end if;
+end;
+$$;
+
+drop trigger if exists tasks_record_event on public.tasks;
+create trigger tasks_record_event
+  after insert or update or delete on public.tasks
+  for each row execute function public.record_task_event();
+
+-- ---------------------------------------------------------------------------
+-- wallpapers — the user's base images. Bytes live in Supabase Storage; this
+-- table holds the metadata and which one is currently active.
+-- ---------------------------------------------------------------------------
+create table if not exists public.wallpapers (
+  id           uuid primary key default gen_random_uuid(),
+  user_id      uuid not null references public.users (id) on delete cascade,
+  label        text,
+  storage_path text not null,
+  width        integer,
+  height       integer,
+  dominant_hex text,
+  is_active    boolean not null default false,
+  created_at   timestamptz not null default now()
+);
+
+create index if not exists wallpapers_user_idx on public.wallpapers (user_id, created_at desc);
+
+-- At most one active wallpaper per user, enforced by the database rather than
+-- by hoping every write path remembers to clear the previous one.
+create unique index if not exists wallpapers_one_active_idx
+  on public.wallpapers (user_id) where is_active;
+
+-- ---------------------------------------------------------------------------
+-- wallpaper_applications — every time a composited wallpaper actually landed
+-- on a device. This is the other half of the history view.
+-- ---------------------------------------------------------------------------
+create table if not exists public.wallpaper_applications (
+  id               uuid primary key default gen_random_uuid(),
+  user_id          uuid not null references public.users (id) on delete cascade,
+  wallpaper_id     uuid references public.wallpapers (id) on delete set null,
+  device_id        uuid references public.devices (id) on delete set null,
+  theme            text not null,
+  overlay_revision text not null,
+  status           text not null default 'applied'
+                   check (status in ('applied', 'failed', 'skipped')),
+  error            text,
+  applied_at       timestamptz not null default now()
+);
+
+create index if not exists wallpaper_apps_user_time_idx
+  on public.wallpaper_applications (user_id, applied_at desc);
+create index if not exists wallpaper_apps_day_idx
+  on public.wallpaper_applications (user_id, (applied_at::date));
+
+-- ---------------------------------------------------------------------------
+-- Daily rollup for the calendar. Returns one row per day in range, including
+-- days with no activity, so the client can render a continuous grid without
+-- filling gaps itself.
+-- ---------------------------------------------------------------------------
+create or replace function public.kian_daily_activity(
+  p_user_id uuid,
+  p_from    date,
+  p_to      date
+)
+returns table (
+  day              date,
+  created_count    integer,
+  completed_count  integer,
+  deleted_count    integer,
+  wallpaper_count  integer
+)
+language sql
+stable
+as $$
+  with days as (
+    select generate_series(p_from, p_to, interval '1 day')::date as day
+  ),
+  ev as (
+    select
+      occurred_at::date as day,
+      count(*) filter (where action = 'created')   as created_count,
+      count(*) filter (where action = 'completed') as completed_count,
+      count(*) filter (where action = 'deleted')   as deleted_count
+    from public.task_events
+    where user_id = p_user_id
+      and occurred_at::date between p_from and p_to
+    group by 1
+  ),
+  wp as (
+    select applied_at::date as day, count(*) as wallpaper_count
+    from public.wallpaper_applications
+    where user_id = p_user_id
+      and status = 'applied'
+      and applied_at::date between p_from and p_to
+    group by 1
+  )
+  select
+    d.day,
+    coalesce(ev.created_count, 0)::integer,
+    coalesce(ev.completed_count, 0)::integer,
+    coalesce(ev.deleted_count, 0)::integer,
+    coalesce(wp.wallpaper_count, 0)::integer
+  from days d
+  left join ev on ev.day = d.day
+  left join wp on wp.day = d.day
+  order by d.day;
+$$;
