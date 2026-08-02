@@ -9,6 +9,7 @@ import { devicesRouter } from './devices.routes.js';
 import { wallpapersRouter } from './wallpapers.routes.js';
 import { historyRouter } from './history.routes.js';
 import { waitlistRouter } from './waitlist.routes.js';
+import { agentRouter } from './agent.routes.js';
 
 export const apiRouter = Router();
 
@@ -43,3 +44,4 @@ apiRouter.use('/v1/devices', devicesRouter);
 apiRouter.use('/v1/wallpapers', wallpapersRouter);
 apiRouter.use('/v1/history', historyRouter);
 apiRouter.use('/v1/waitlist', waitlistRouter);
+apiRouter.use('/v1/agent', agentRouter);

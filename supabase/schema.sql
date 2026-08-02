@@ -660,3 +660,154 @@ $$;
 -- ---------------------------------------------------------------------------
 alter table public.user_preferences
   add column if not exists timezone text not null default 'UTC';
+
+-- ###########################################################################
+-- v0.5 — agent conversations
+--
+-- Kian's replies used to be regex output with no state. Now that a model
+-- produces them, the turn history has to survive the request: continuity
+-- within a session, and something to replay when the user comes back.
+-- ###########################################################################
+
+create table if not exists public.conversations (
+  id         uuid primary key default gen_random_uuid(),
+  user_id    uuid not null references public.users (id) on delete cascade,
+  title      text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists conversations_user_time_idx
+  on public.conversations (user_id, updated_at desc);
+
+-- ---------------------------------------------------------------------------
+-- agent_messages — one row per turn, in the shape the Messages API wants.
+--
+-- `content` holds the full content-block array rather than a flattened string,
+-- because tool_use and tool_result blocks have to round-trip verbatim: replay
+-- an assistant turn without its tool_use block and the following tool_result
+-- has nothing to attach to, and the API rejects the request.
+--
+-- `text` is the same turn flattened for display. Denormalised on purpose — the
+-- history UI shouldn't have to understand content blocks to render a bubble.
+--
+-- Tool results are sent back with role 'user', which is why the check allows
+-- only the two API roles rather than a separate 'tool' one.
+-- ---------------------------------------------------------------------------
+create table if not exists public.agent_messages (
+  id              bigserial primary key,
+  conversation_id uuid not null references public.conversations (id) on delete cascade,
+  user_id         uuid not null references public.users (id) on delete cascade,
+  role            text not null check (role in ('user', 'assistant')),
+  content         jsonb not null,
+  text            text,
+  created_at      timestamptz not null default now()
+);
+
+-- The loop reads the newest N of one conversation, ordered by id.
+create index if not exists agent_messages_conversation_idx
+  on public.agent_messages (conversation_id, id desc);
+
+drop trigger if exists conversations_touch on public.conversations;
+create trigger conversations_touch before update on public.conversations
+  for each row execute function public.touch_updated_at();
+
+-- ###########################################################################
+-- v0.6 — the list belongs to a day, and the day belongs to the user
+--
+-- Two related bugs. First, tasks had no notion of which day they were on, so
+-- GET /v1/tasks returned every task the account had ever created and the list
+-- never rolled over — a task added on the 2nd was still sitting on the list on
+-- the 3rd, alongside everything already ticked off.
+--
+-- Second, days were bucketed in UTC. For a user in IST that meant "today" only
+-- flipped at 05:30 local, so for five and a half hours every morning the app
+-- and the wallpaper both disagreed with the calendar on the wall.
+--
+-- A task now carries the local calendar day it sits on. The API rolls anything
+-- still open forward onto today the first time a new day is read; completed
+-- rows stay behind on the day they were finished, which is what makes a past
+-- day a record rather than a rolling backlog.
+-- ###########################################################################
+
+alter table public.tasks
+  add column if not exists list_day date;
+
+-- Existing rows belong to the day they were created. UTC is the only bucketing
+-- the old data ever had, so it is also the only honest backfill.
+update public.tasks
+   set list_day = (created_at at time zone 'UTC')::date
+ where list_day is null;
+
+-- A safety net only. Every write path sets list_day explicitly from the user's
+-- own zone; this default just stops a stray insert from violating NOT NULL.
+alter table public.tasks
+  alter column list_day set default (now() at time zone 'UTC')::date;
+
+alter table public.tasks
+  alter column list_day set not null;
+
+create index if not exists tasks_day_idx
+  on public.tasks (user_id, list_day, position);
+
+-- ---------------------------------------------------------------------------
+-- The calendar rollup buckets in the user's zone rather than UTC.
+--
+-- Dropped rather than replaced: adding a parameter creates a second function
+-- instead of replacing the first, and the two would then be ambiguous for any
+-- three-argument call.
+-- ---------------------------------------------------------------------------
+drop function if exists public.kian_daily_activity(uuid, date, date);
+
+create or replace function public.kian_daily_activity(
+  p_user_id  uuid,
+  p_from     date,
+  p_to       date,
+  p_timezone text default 'UTC'
+)
+returns table (
+  day              date,
+  created_count    integer,
+  completed_count  integer,
+  deleted_count    integer,
+  wallpaper_count  integer
+)
+language sql
+stable
+as $$
+  with days as (
+    select generate_series(p_from, p_to, interval '1 day')::date as day
+  ),
+  -- Range predicates on the raw timestamptz keep the btree usable; only the
+  -- grouping expression pays for the zone conversion.
+  ev as (
+    select
+      (occurred_at at time zone p_timezone)::date as day,
+      count(*) filter (where action = 'created')   as created_count,
+      count(*) filter (where action = 'completed') as completed_count,
+      count(*) filter (where action = 'deleted')   as deleted_count
+    from public.task_events
+    where user_id = p_user_id
+      and occurred_at >= (p_from::timestamp at time zone p_timezone)
+      and occurred_at <  ((p_to + 1)::timestamp at time zone p_timezone)
+    group by 1
+  ),
+  wp as (
+    select (created_at at time zone p_timezone)::date as day, count(*) as wallpaper_count
+    from public.wallpaper_renders
+    where user_id = p_user_id
+      and created_at >= (p_from::timestamp at time zone p_timezone)
+      and created_at <  ((p_to + 1)::timestamp at time zone p_timezone)
+    group by 1
+  )
+  select
+    d.day,
+    coalesce(ev.created_count, 0)::integer,
+    coalesce(ev.completed_count, 0)::integer,
+    coalesce(ev.deleted_count, 0)::integer,
+    coalesce(wp.wallpaper_count, 0)::integer
+  from days d
+  left join ev on ev.day = d.day
+  left join wp on wp.day = d.day
+  order by d.day;
+$$;

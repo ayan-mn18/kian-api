@@ -13,6 +13,15 @@ const schema = z.object({
 
   SUPABASE_URL: z.string().url(),
   SUPABASE_SERVICE_ROLE_KEY: z.string().min(1),
+
+  // Optional so the rest of the API boots without it. The agent routes report
+  // 503 when it's absent rather than the process refusing to start.
+  ANTHROPIC_API_KEY: z.string().min(1).optional(),
+
+  // Overridable so the model can be raised without a deploy. See the note in
+  // agent/agent.service.ts before changing it — the request shape is tuned for
+  // the default, and not every model accepts the same parameters.
+  ANTHROPIC_MODEL: z.string().min(1).default('claude-haiku-4-5'),
 });
 
 const parsed = schema.safeParse(process.env);

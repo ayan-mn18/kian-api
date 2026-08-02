@@ -6,12 +6,13 @@ import { currentUser, requireAuth } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import { recordEvent } from '../services/log.service.js';
 import { scheduleRender } from '../services/render.queue.js';
+import { ensureToday } from '../services/day.service.js';
 
 export const tasksRouter = Router();
 tasksRouter.use(requireAuth);
 
 const TASK_COLUMNS =
-  'id, title, notes, completed, completed_at, position, due_date, created_at, updated_at';
+  'id, title, notes, completed, completed_at, position, due_date, list_day, created_at, updated_at';
 
 /**
  * Where the write came from. Stamped onto the row so the history trigger can
@@ -63,15 +64,25 @@ const reorderSchema = z.object({
   ids: z.array(z.string().uuid()).min(1).max(200),
 });
 
-/** GET /v1/tasks — today's list, ordered the way the overlay renders it. */
+/**
+ * GET /v1/tasks — today's list, ordered the way the overlay renders it.
+ *
+ * "Today" is the user's own calendar day, and reading it is what rolls the
+ * list over: anything left open yesterday is carried onto today first, so an
+ * unfinished task survives midnight while a completed one stays behind on the
+ * day it was ticked off.
+ */
 tasksRouter.get('/', validateQuery(listQuerySchema), async (req, res) => {
   const { id: userId } = currentUser(req);
   const q = res.locals.query as z.infer<typeof listQuerySchema>;
+
+  const { day } = await ensureToday(userId);
 
   let query = supabase
     .from('tasks')
     .select(TASK_COLUMNS)
     .eq('user_id', userId)
+    .eq('list_day', day)
     .order('position', { ascending: true })
     .order('created_at', { ascending: true })
     .limit(q.limit);
@@ -85,6 +96,7 @@ tasksRouter.get('/', validateQuery(listQuerySchema), async (req, res) => {
   const done = tasks.filter((t) => t.completed).length;
 
   res.json({
+    day,
     tasks,
     progress: { completed: done, total: tasks.length },
   });
@@ -94,13 +106,17 @@ tasksRouter.post('/', validateBody(createSchema), async (req, res) => {
   const { id: userId } = currentUser(req);
   const body = req.body as z.infer<typeof createSchema>;
 
-  // Default new tasks to the end of the list.
+  const { day } = await ensureToday(userId);
+
+  // Default new tasks to the end of today's list. Positions are per-day, so a
+  // fresh day starts back at zero rather than continuing yesterday's numbering.
   let position = body.position;
   if (position === undefined) {
     const { data: last } = await supabase
       .from('tasks')
       .select('position')
       .eq('user_id', userId)
+      .eq('list_day', day)
       .order('position', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -114,6 +130,7 @@ tasksRouter.post('/', validateBody(createSchema), async (req, res) => {
       title: body.title,
       notes: body.notes ?? null,
       due_date: body.dueDate ?? null,
+      list_day: day,
       position,
       origin_source: body.source ?? 'api',
       origin_device_id: body.deviceId ?? null,

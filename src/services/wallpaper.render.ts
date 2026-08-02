@@ -6,6 +6,7 @@ import { logger } from '../lib/logger.js';
 import { BUCKETS, downloadObject, removeObjects, uploadObject } from './storage.service.js';
 import { cssGradientToSvg, solidSvg } from './gradient.js';
 import { buildOverlay } from './overlay.layout.js';
+import { ensureToday } from './day.service.js';
 import type { OverlayPosition, OverlayTheme, RenderTask } from './overlay.layout.js';
 
 /**
@@ -157,7 +158,12 @@ async function composite(request: RenderRequest): Promise<RenderRow | null> {
   // Guarantees a library exists for accounts that have never opened the page.
   await supabase.rpc('kian_seed_wallpapers', { p_user_id: userId });
 
-  const [wallpaperResult, settingsResult, tasksResult, prefsResult, latestResult] =
+  // Ahead of the reads, not alongside them: the wallpaper has to show the same
+  // list the app does, and a render triggered just after midnight is often the
+  // first thing to notice the day changed.
+  const { day, timezone: timeZone } = await ensureToday(userId);
+
+  const [wallpaperResult, settingsResult, tasksResult, latestResult] =
     await Promise.all([
       supabase
         .from('wallpapers')
@@ -174,9 +180,9 @@ async function composite(request: RenderRequest): Promise<RenderRow | null> {
         .from('tasks')
         .select('title, completed, position, created_at')
         .eq('user_id', userId)
+        .eq('list_day', day)
         .order('position', { ascending: true })
         .order('created_at', { ascending: true }),
-      supabase.from('user_preferences').select('timezone').eq('user_id', userId).maybeSingle(),
       supabase
         .from('wallpaper_renders')
         .select(RENDER_COLUMNS)
@@ -206,13 +212,16 @@ async function composite(request: RenderRequest): Promise<RenderRow | null> {
     .slice(0, settings.max_tasks ?? 7)
     .map((t) => ({ title: t.title, completed: t.completed }));
 
-  const timeZone = prefsResult.data?.timezone || 'UTC';
   const base = await loadBase(wallpaper);
 
+  // The day is part of the revision so the date header alone is enough to make
+  // a new render: at midnight the list may be byte-identical but the image on
+  // the desktop is now showing yesterday's date.
   const revision = revisionOf({
     wallpaper: wallpaper.id,
     settings,
     tasks: visible,
+    day,
     size: [base.width, base.height],
   });
 

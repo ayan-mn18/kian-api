@@ -6,6 +6,8 @@ import { currentUser, requireAuth } from '../middleware/auth.js';
 import { validateQuery } from '../middleware/validate.js';
 import { BUCKETS, signUrls } from '../services/storage.service.js';
 import { RENDER_COLUMNS, type RenderRow } from '../services/wallpaper.render.js';
+import { timezoneOf } from '../services/day.service.js';
+import { dayEnd, dayStart } from '../lib/day.js';
 
 export const historyRouter = Router();
 historyRouter.use(requireAuth);
@@ -58,10 +60,13 @@ historyRouter.get('/activity', validateQuery(activityQuerySchema), async (req, r
   const { id: userId } = currentUser(req);
   const q = res.locals.query as z.infer<typeof activityQuerySchema>;
 
+  const timezone = await timezoneOf(userId);
+
   const { data, error } = await supabase.rpc('kian_daily_activity', {
     p_user_id: userId,
     p_from: q.from,
     p_to: q.to,
+    p_timezone: timezone,
   });
 
   if (error) throw new Error(`Failed to load activity: ${error.message}`);
@@ -90,8 +95,10 @@ historyRouter.get('/activity', validateQuery(activityQuerySchema), async (req, r
 /**
  * GET /v1/history/day/:day — the full timeline for one day.
  *
- * Bucketed in UTC to match kian_daily_activity, so a cell in the calendar and
- * the timeline it opens always agree on what happened that day.
+ * Bucketed in the user's own zone to match kian_daily_activity, so a cell in
+ * the calendar and the timeline it opens always agree on what happened that
+ * day. The window is derived rather than assumed to be 24 hours — on a DST
+ * changeover the local day is 23 or 25.
  */
 historyRouter.get('/day/:day', async (req, res) => {
   const { id: userId } = currentUser(req);
@@ -99,10 +106,16 @@ historyRouter.get('/day/:day', async (req, res) => {
 
   if (!DAY.test(day)) throw ApiError.badRequest('Expected a YYYY-MM-DD day');
 
-  const start = `${day}T00:00:00.000Z`;
-  const endMs = Date.parse(start) + 86_400_000;
-  if (Number.isNaN(endMs)) throw ApiError.badRequest('Not a real date');
-  const end = new Date(endMs).toISOString();
+  const timezone = await timezoneOf(userId);
+
+  let start: string;
+  let end: string;
+  try {
+    start = dayStart(day, timezone).toISOString();
+    end = dayEnd(day, timezone).toISOString();
+  } catch {
+    throw ApiError.badRequest('Not a real date');
+  }
 
   const [eventsResult, applicationsResult, rendersResult] = await Promise.all([
     supabase
