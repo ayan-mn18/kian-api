@@ -156,10 +156,11 @@ create table if not exists public.task_events (
   occurred_at    timestamptz not null default now()
 );
 
+-- A day is just a range on occurred_at, so this btree serves both the timeline
+-- and the calendar rollup. (An index on occurred_at::date is impossible here:
+-- the cast depends on the TimeZone setting and so isn't IMMUTABLE.)
 create index if not exists task_events_user_time_idx
   on public.task_events (user_id, occurred_at desc);
-create index if not exists task_events_day_idx
-  on public.task_events (user_id, (occurred_at::date));
 create index if not exists task_events_task_idx on public.task_events (task_id);
 
 -- ---------------------------------------------------------------------------
@@ -186,8 +187,11 @@ begin
     return new;
 
   elsif (tg_op = 'DELETE') then
+    -- task_id is deliberately null: this fires AFTER the row is gone, so
+    -- referencing old.id would violate the foreign key. title_snapshot is what
+    -- carries the deleted task into history anyway.
     insert into public.task_events (user_id, task_id, action, title_snapshot, source)
-    values (old.user_id, old.id, 'deleted', old.title, src);
+    values (old.user_id, null, 'deleted', old.title, src);
     return old;
 
   else
@@ -262,8 +266,6 @@ create table if not exists public.wallpaper_applications (
 
 create index if not exists wallpaper_apps_user_time_idx
   on public.wallpaper_applications (user_id, applied_at desc);
-create index if not exists wallpaper_apps_day_idx
-  on public.wallpaper_applications (user_id, (applied_at::date));
 
 -- ---------------------------------------------------------------------------
 -- Daily rollup for the calendar. Returns one row per day in range, including
@@ -288,23 +290,27 @@ as $$
   with days as (
     select generate_series(p_from, p_to, interval '1 day')::date as day
   ),
+  -- Range predicates rather than a cast on the column, so the
+  -- (user_id, occurred_at) btree is usable. Days are bucketed in UTC.
   ev as (
     select
-      occurred_at::date as day,
+      (occurred_at at time zone 'UTC')::date as day,
       count(*) filter (where action = 'created')   as created_count,
       count(*) filter (where action = 'completed') as completed_count,
       count(*) filter (where action = 'deleted')   as deleted_count
     from public.task_events
     where user_id = p_user_id
-      and occurred_at::date between p_from and p_to
+      and occurred_at >= p_from::timestamptz
+      and occurred_at <  (p_to + 1)::timestamptz
     group by 1
   ),
   wp as (
-    select applied_at::date as day, count(*) as wallpaper_count
+    select (applied_at at time zone 'UTC')::date as day, count(*) as wallpaper_count
     from public.wallpaper_applications
     where user_id = p_user_id
       and status = 'applied'
-      and applied_at::date between p_from and p_to
+      and applied_at >= p_from::timestamptz
+      and applied_at <  (p_to + 1)::timestamptz
     group by 1
   )
   select
