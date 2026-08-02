@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { MulterError } from 'multer';
 import { ZodError } from 'zod';
 import { ApiError } from '../lib/errors.js';
 import { logger } from '../lib/logger.js';
@@ -19,6 +20,21 @@ export function errorHandler(err: unknown, req: Request, res: Response, _next: N
         code: 'validation_error',
         message: 'Request validation failed',
         details: err.issues.map((i) => ({ path: i.path.join('.'), message: i.message })),
+      },
+      requestId,
+    });
+  }
+
+  // An upload that's too large is the user's mistake, not ours — say so plainly
+  // instead of letting it fall through to a 500.
+  if (err instanceof MulterError) {
+    return res.status(400).json({
+      error: {
+        code: 'upload_rejected',
+        message:
+          err.code === 'LIMIT_FILE_SIZE'
+            ? 'That image is larger than 20 MB'
+            : 'That upload could not be read',
       },
       requestId,
     });

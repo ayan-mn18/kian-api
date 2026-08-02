@@ -324,3 +324,339 @@ as $$
   left join wp on wp.day = d.day
   order by d.day;
 $$;
+
+-- ###########################################################################
+-- v0.3 — user preferences, wallpaper presets, event provenance
+-- ###########################################################################
+
+-- ---------------------------------------------------------------------------
+-- user_preferences — everything on the Settings page that isn't about how the
+-- overlay *renders*. Kept separate from overlay_settings on purpose: that table
+-- is read by the macOS agent and the iOS Shortcut on every poll, and it has no
+-- business shipping the user's voice choice to a wallpaper compositor.
+-- ---------------------------------------------------------------------------
+create table if not exists public.user_preferences (
+  user_id              uuid primary key references public.users (id) on delete cascade,
+  -- 'browser' means "don't call ElevenLabs, use the client's own synthesiser"
+  voice_id             text not null default 'rachel'
+                       check (voice_id in ('rachel', 'adam', 'bella', 'browser')),
+  speak_replies        boolean not null default true,
+  wake_word            boolean not null default false,
+  auto_apply_wallpaper boolean not null default true,
+  notify_on_failure    boolean not null default false,
+  created_at           timestamptz not null default now(),
+  updated_at           timestamptz not null default now()
+);
+
+drop trigger if exists user_preferences_touch on public.user_preferences;
+create trigger user_preferences_touch before update on public.user_preferences
+  for each row execute function public.touch_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- devices — identity for upsert. A client heartbeat shouldn't create a new row
+-- every time it starts; (user, kind, name) is stable enough to be the key.
+-- ---------------------------------------------------------------------------
+create unique index if not exists devices_user_identity_idx
+  on public.devices (user_id, kind, name);
+
+-- ---------------------------------------------------------------------------
+-- wallpapers — bundled presets alongside uploads.
+--
+-- A preset has no bytes in Storage: `preview` holds a CSS background value the
+-- web app renders directly, and the native clients generate the same gradient.
+-- That lets a brand-new account have a working wallpaper before it has uploaded
+-- anything, so storage_path can no longer be required.
+-- ---------------------------------------------------------------------------
+alter table public.wallpapers
+  add column if not exists preview text,
+  add column if not exists kind text not null default 'upload';
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'wallpapers_kind_check'
+  ) then
+    alter table public.wallpapers
+      add constraint wallpapers_kind_check check (kind in ('preset', 'upload'));
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint where conname = 'wallpapers_has_source_check'
+  ) then
+    -- Every row must be renderable by *something*.
+    alter table public.wallpapers
+      add constraint wallpapers_has_source_check
+      check (storage_path is not null or preview is not null);
+  end if;
+end
+$$;
+
+alter table public.wallpapers alter column storage_path drop not null;
+
+-- ---------------------------------------------------------------------------
+-- Provenance on tasks.
+--
+-- The history view says *where* something happened ("completed on iPhone",
+-- "added by voice"). The trigger used to read that from a `kian.source` GUC,
+-- which only works over a direct Postgres connection — the API talks to
+-- Supabase over PostgREST, where every statement is its own transaction and a
+-- `set local` has nowhere to live. So the writer stamps the row instead, and
+-- the trigger reads the stamp.
+-- ---------------------------------------------------------------------------
+alter table public.tasks
+  add column if not exists origin_source text not null default 'api',
+  add column if not exists origin_device_id uuid references public.devices (id) on delete set null;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'tasks_origin_source_check'
+  ) then
+    alter table public.tasks
+      add constraint tasks_origin_source_check
+      check (origin_source in ('api', 'web', 'macos', 'ios', 'shortcuts', 'voice'));
+  end if;
+end
+$$;
+
+create or replace function public.record_task_event()
+returns trigger
+language plpgsql
+as $$
+declare
+  -- Row stamp first, then the GUC (still honoured for direct psql/agent
+  -- connections), then a safe default.
+  src text;
+  dev uuid;
+  act text;
+begin
+  if (tg_op = 'DELETE') then
+    -- Deleting a user cascades: Postgres removes the users row first, then the
+    -- tasks that reference it. Writing a history row here would violate
+    -- task_events_user_id_fkey — and that history is on its way out anyway.
+    if not exists (select 1 from public.users where id = old.user_id) then
+      return old;
+    end if;
+
+    src := coalesce(old.origin_source, nullif(current_setting('kian.source', true), ''), 'api');
+    dev := old.origin_device_id;
+    -- task_id is deliberately null: this fires AFTER the row is gone, so
+    -- referencing old.id would violate the foreign key. title_snapshot is what
+    -- carries the deleted task into history anyway.
+    insert into public.task_events (user_id, task_id, action, title_snapshot, source, device_id)
+    values (old.user_id, null, 'deleted', old.title, src, dev);
+    return old;
+  end if;
+
+  src := coalesce(new.origin_source, nullif(current_setting('kian.source', true), ''), 'api');
+  dev := new.origin_device_id;
+
+  if (tg_op = 'INSERT') then
+    insert into public.task_events (user_id, task_id, action, title_snapshot, source, device_id)
+    values (new.user_id, new.id, 'created', new.title, src, dev);
+    return new;
+  end if;
+
+  -- Completion changes are the interesting signal; title edits come next.
+  if (new.completed is distinct from old.completed) then
+    act := case when new.completed then 'completed' else 'reopened' end;
+  elsif (new.title is distinct from old.title) then
+    act := 'updated';
+  else
+    -- Reordering fires constantly during drag, and a bare provenance restamp
+    -- isn't history either.
+    return new;
+  end if;
+
+  insert into public.task_events (user_id, task_id, action, title_snapshot, source, device_id, detail)
+  values (
+    new.user_id, new.id, act, new.title, src, dev,
+    case when act = 'updated'
+         then jsonb_build_object('from', old.title, 'to', new.title)
+         else '{}'::jsonb end
+  );
+  return new;
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Seed the built-in wallpaper presets for a user. Idempotent — safe to call on
+-- every first read of the library.
+-- ---------------------------------------------------------------------------
+create or replace function public.kian_seed_wallpapers(p_user_id uuid)
+returns void
+language plpgsql
+as $$
+declare
+  n integer;
+begin
+  select count(*) into n from public.wallpapers where user_id = p_user_id;
+  if n > 0 then return; end if;
+
+  insert into public.wallpapers (user_id, label, kind, preview, width, height, dominant_hex, is_active)
+  values
+    (p_user_id, 'Nebula', 'preset',
+     'radial-gradient(ellipse at 22% 18%, #3b1d6e 0%, transparent 55%), radial-gradient(ellipse at 78% 82%, #7c2d8f 0%, transparent 50%), linear-gradient(160deg, #100a20 0%, #05030b 60%, #1a0d2e 100%)',
+     5120, 2880, '#3b1d6e', true),
+    (p_user_id, 'Deep Field', 'preset',
+     'radial-gradient(ellipse at 70% 30%, #1e3a5f 0%, transparent 55%), linear-gradient(200deg, #0b1220 0%, #05030b 70%)',
+     5120, 2880, '#1e3a5f', false),
+    (p_user_id, 'Ember', 'preset',
+     'radial-gradient(ellipse at 30% 70%, #7c2d12 0%, transparent 55%), linear-gradient(140deg, #1a0b08 0%, #05030b 70%)',
+     3840, 2160, '#7c2d12', false);
+end;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- waitlist — the landing page signup form.
+--
+-- Unauthenticated writes, so it holds nothing but an email and where it came
+-- from. Re-submitting the same address is a no-op, not a duplicate row (and
+-- not an error the visitor has to see).
+--
+-- The uniqueness is on the bare column, not lower(email): PostgREST's upsert
+-- resolves ON CONFLICT by column name and cannot target an expression index.
+-- The API lowercases before writing, which makes the two equivalent.
+-- ---------------------------------------------------------------------------
+create table if not exists public.waitlist (
+  id         uuid primary key default gen_random_uuid(),
+  email      text not null,
+  source     text not null default 'web',
+  created_at timestamptz not null default now()
+);
+
+drop index if exists public.waitlist_email_idx;
+create unique index if not exists waitlist_email_key on public.waitlist (email);
+
+-- ###########################################################################
+-- v0.4 — rendered wallpapers
+--
+-- Up to here a "wallpaper" was only ever a base image plus a description of how
+-- the overlay *should* look. This section adds the artifact itself: the API
+-- composites the overlay onto the base with sharp and stores the resulting PNG,
+-- so a task added by voice from a phone produces a finished wallpaper without
+-- any client being awake to draw it.
+-- ###########################################################################
+
+-- ---------------------------------------------------------------------------
+-- wallpapers — uploads carry real bytes now, so keep what came in with them.
+-- Presets still have no storage_path; the renderer synthesises their gradient.
+-- ---------------------------------------------------------------------------
+alter table public.wallpapers
+  add column if not exists mime_type     text,
+  add column if not exists bytes         integer,
+  add column if not exists original_name text;
+
+-- ---------------------------------------------------------------------------
+-- wallpaper_renders — one row per composited PNG, newest first.
+--
+-- Distinct from wallpaper_applications on purpose: a render is something the
+-- server produced, an application is a client reporting it actually set the
+-- desktop. A render with no application means the image is waiting for a device
+-- to come and collect it.
+--
+-- `trigger_event` is not called `trigger` because that's a reserved word in
+-- Postgres and would need quoting at every call site.
+-- ---------------------------------------------------------------------------
+create table if not exists public.wallpaper_renders (
+  id            uuid primary key default gen_random_uuid(),
+  user_id       uuid not null references public.users (id) on delete cascade,
+  wallpaper_id  uuid references public.wallpapers (id) on delete set null,
+  storage_path  text not null,
+  width         integer not null,
+  height        integer not null,
+  bytes         integer,
+  theme         text not null,
+  position      text not null,
+  task_count    integer not null default 0,
+  done_count    integer not null default 0,
+  revision      text not null,
+  trigger_event text not null default 'manual',
+  -- What the user would recognise: the title of the task that caused this.
+  trigger_label text,
+  source        text not null default 'api',
+  device_id     uuid references public.devices (id) on delete set null,
+  created_at    timestamptz not null default now()
+);
+
+create index if not exists wallpaper_renders_user_time_idx
+  on public.wallpaper_renders (user_id, created_at desc);
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint where conname = 'wallpaper_renders_trigger_check'
+  ) then
+    alter table public.wallpaper_renders
+      add constraint wallpaper_renders_trigger_check
+      check (trigger_event in (
+        'task.created', 'task.completed', 'task.reopened', 'task.updated',
+        'task.deleted', 'settings.changed', 'wallpaper.changed', 'manual'
+      ));
+  end if;
+end $$;
+
+-- ---------------------------------------------------------------------------
+-- The calendar's wallpaper count now tracks renders rather than applications.
+--
+-- Applications only exist once a macOS or iOS client is running to report them,
+-- so counting those left the column stuck at zero for every web-only user.
+-- A render is the event that actually happened that day.
+-- ---------------------------------------------------------------------------
+create or replace function public.kian_daily_activity(
+  p_user_id uuid,
+  p_from    date,
+  p_to      date
+)
+returns table (
+  day              date,
+  created_count    integer,
+  completed_count  integer,
+  deleted_count    integer,
+  wallpaper_count  integer
+)
+language sql
+stable
+as $$
+  with days as (
+    select generate_series(p_from, p_to, interval '1 day')::date as day
+  ),
+  ev as (
+    select
+      (occurred_at at time zone 'UTC')::date as day,
+      count(*) filter (where action = 'created')   as created_count,
+      count(*) filter (where action = 'completed') as completed_count,
+      count(*) filter (where action = 'deleted')   as deleted_count
+    from public.task_events
+    where user_id = p_user_id
+      and occurred_at >= p_from::timestamptz
+      and occurred_at <  (p_to + 1)::timestamptz
+    group by 1
+  ),
+  wp as (
+    select (created_at at time zone 'UTC')::date as day, count(*) as wallpaper_count
+    from public.wallpaper_renders
+    where user_id = p_user_id
+      and created_at >= p_from::timestamptz
+      and created_at <  (p_to + 1)::timestamptz
+    group by 1
+  )
+  select
+    d.day,
+    coalesce(ev.created_count, 0)::integer,
+    coalesce(ev.completed_count, 0)::integer,
+    coalesce(ev.deleted_count, 0)::integer,
+    coalesce(wp.wallpaper_count, 0)::integer
+  from days d
+  left join ev on ev.day = d.day
+  left join wp on wp.day = d.day
+  order by d.day;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- The overlay prints today's date, so the renderer needs to know whose "today"
+-- it is. Without this every wallpaper rendered after 18:30 IST would show
+-- yesterday. The web client reports the browser's IANA zone on first load.
+-- ---------------------------------------------------------------------------
+alter table public.user_preferences
+  add column if not exists timezone text not null default 'UTC';

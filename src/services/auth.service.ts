@@ -89,9 +89,12 @@ export async function register(input: {
 
   if (error || !data) throw new Error(`Failed to create user: ${error?.message}`);
 
-  // Give every new user a default overlay config so the wallpaper engine
-  // always has something to render.
-  await supabase.from('overlay_settings').insert({ user_id: data.id });
+  // Give every new user their default config rows so the wallpaper engine and
+  // the settings page always have something to read.
+  await Promise.all([
+    supabase.from('overlay_settings').insert({ user_id: data.id }),
+    supabase.from('user_preferences').insert({ user_id: data.id }),
+  ]);
 
   const user = data as AuthUser;
   return { user, tokens: await issueTokens({ id: user.id, email: user.email }) };
@@ -162,6 +165,24 @@ export async function logout(refreshToken: string): Promise<void> {
     .update({ revoked_at: new Date().toISOString() })
     .eq('token_hash', hashRefreshToken(refreshToken))
     .is('revoked_at', null);
+}
+
+/** Re-authentication for destructive actions the access token alone shouldn't buy. */
+export async function verifyPassword(userId: string, password: string): Promise<boolean> {
+  const { data } = await supabase
+    .from('users')
+    .select('password_hash')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (!data) return false;
+  return bcrypt.compare(password, (data as { password_hash: string }).password_hash);
+}
+
+/** Every child table cascades off users.id, so this is genuinely everything. */
+export async function deleteAccount(userId: string): Promise<void> {
+  const { error } = await supabase.from('users').delete().eq('id', userId);
+  if (error) throw new Error(`Failed to delete account: ${error.message}`);
 }
 
 export async function getUserById(id: string): Promise<AuthUser | null> {

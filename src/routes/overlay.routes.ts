@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { supabase } from '../lib/supabase.js';
 import { currentUser, requireAuth } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
+import { scheduleRender } from '../services/render.queue.js';
 
 export const overlayRouter = Router();
 overlayRouter.use(requireAuth);
@@ -94,6 +95,9 @@ overlayRouter.patch('/settings', validateBody(updateSchema), async (req, res) =>
     .single();
 
   if (error) throw new Error(`Failed to update overlay settings: ${error.message}`);
+
+  // Theme, position and which elements show all change the picture.
+  scheduleRender({ userId, trigger: 'settings.changed', label: data.theme, source: 'web' });
 
   res.json({ settings: data });
 });

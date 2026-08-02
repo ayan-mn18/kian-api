@@ -5,12 +5,24 @@ import { ApiError } from '../lib/errors.js';
 import { currentUser, requireAuth } from '../middleware/auth.js';
 import { validateBody, validateQuery } from '../middleware/validate.js';
 import { recordEvent } from '../services/log.service.js';
+import { scheduleRender } from '../services/render.queue.js';
 
 export const tasksRouter = Router();
 tasksRouter.use(requireAuth);
 
 const TASK_COLUMNS =
   'id, title, notes, completed, completed_at, position, due_date, created_at, updated_at';
+
+/**
+ * Where the write came from. Stamped onto the row so the history trigger can
+ * read it — see the v0.3 note in supabase/schema.sql for why this isn't a GUC.
+ */
+const SOURCES = ['api', 'web', 'macos', 'ios', 'shortcuts', 'voice'] as const;
+
+const originSchema = {
+  source: z.enum(SOURCES).optional(),
+  deviceId: z.string().uuid().optional(),
+};
 
 const listQuerySchema = z.object({
   completed: z
@@ -20,11 +32,17 @@ const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
+const deleteQuerySchema = z.object({
+  source: z.enum(SOURCES).optional(),
+  deviceId: z.string().uuid().optional(),
+});
+
 const createSchema = z.object({
   title: z.string().min(1).max(280),
   notes: z.string().max(2000).optional(),
   dueDate: z.string().date().optional(),
   position: z.number().int().min(0).optional(),
+  ...originSchema,
 });
 
 const updateSchema = z
@@ -34,8 +52,12 @@ const updateSchema = z
     completed: z.boolean().optional(),
     dueDate: z.string().date().nullable().optional(),
     position: z.number().int().min(0).optional(),
+    ...originSchema,
   })
-  .refine((v) => Object.keys(v).length > 0, { message: 'No fields to update' });
+  .refine(
+    (v) => Object.keys(v).some((k) => k !== 'source' && k !== 'deviceId'),
+    { message: 'No fields to update' },
+  );
 
 const reorderSchema = z.object({
   ids: z.array(z.string().uuid()).min(1).max(200),
@@ -93,6 +115,8 @@ tasksRouter.post('/', validateBody(createSchema), async (req, res) => {
       notes: body.notes ?? null,
       due_date: body.dueDate ?? null,
       position,
+      origin_source: body.source ?? 'api',
+      origin_device_id: body.deviceId ?? null,
     })
     .select(TASK_COLUMNS)
     .single();
@@ -104,6 +128,16 @@ tasksRouter.post('/', validateBody(createSchema), async (req, res) => {
     event: 'task.created',
     requestId: req.requestId,
     context: { taskId: data.id },
+  });
+
+  // The list changed, so the wallpaper is now stale. Queued rather than awaited:
+  // compositing takes a few hundred ms and the caller shouldn't pay for it.
+  scheduleRender({
+    userId,
+    trigger: 'task.created',
+    label: data.title,
+    source: body.source ?? 'api',
+    deviceId: body.deviceId ?? null,
   });
 
   res.status(201).json({ task: data });
@@ -118,6 +152,8 @@ tasksRouter.patch('/:id', validateBody(updateSchema), async (req, res) => {
   if (body.notes !== undefined) patch.notes = body.notes;
   if (body.position !== undefined) patch.position = body.position;
   if (body.dueDate !== undefined) patch.due_date = body.dueDate;
+  if (body.source !== undefined) patch.origin_source = body.source;
+  if (body.deviceId !== undefined) patch.origin_device_id = body.deviceId;
   if (body.completed !== undefined) {
     patch.completed = body.completed;
     patch.completed_at = body.completed ? new Date().toISOString() : null;
@@ -143,18 +179,49 @@ tasksRouter.patch('/:id', validateBody(updateSchema), async (req, res) => {
     });
   }
 
+  scheduleRender({
+    userId,
+    trigger:
+      body.completed === undefined
+        ? 'task.updated'
+        : body.completed
+          ? 'task.completed'
+          : 'task.reopened',
+    label: data.title,
+    source: body.source ?? 'api',
+    deviceId: body.deviceId ?? null,
+  });
+
   res.json({ task: data });
 });
 
-tasksRouter.delete('/:id', async (req, res) => {
+tasksRouter.delete('/:id', validateQuery(deleteQuerySchema), async (req, res) => {
   const { id: userId } = currentUser(req);
+  const q = res.locals.query as z.infer<typeof deleteQuerySchema>;
+
+  // Stamp the provenance before the row disappears: the AFTER DELETE trigger
+  // reads it off OLD, and without this a task added by voice would be recorded
+  // as "removed via voice" no matter where the delete actually came from. An
+  // origin-only update writes no history row of its own.
+  if (q.source || q.deviceId) {
+    await supabase
+      .from('tasks')
+      .update({
+        ...(q.source ? { origin_source: q.source } : {}),
+        ...(q.deviceId ? { origin_device_id: q.deviceId } : {}),
+      })
+      .eq('id', req.params.id)
+      .eq('user_id', userId);
+  }
 
   const { data, error } = await supabase
     .from('tasks')
     .delete()
     .eq('id', req.params.id)
     .eq('user_id', userId)
-    .select('id')
+    // The title comes back with the deletion so the render history can say
+    // which task went, rather than just that something did.
+    .select('id, title')
     .maybeSingle();
 
   if (error) throw new Error(`Failed to delete task: ${error.message}`);
@@ -165,6 +232,14 @@ tasksRouter.delete('/:id', async (req, res) => {
     event: 'task.deleted',
     requestId: req.requestId,
     context: { taskId: req.params.id },
+  });
+
+  scheduleRender({
+    userId,
+    trigger: 'task.deleted',
+    label: data.title,
+    source: q.source ?? 'api',
+    deviceId: q.deviceId ?? null,
   });
 
   res.status(204).send();
@@ -180,6 +255,9 @@ tasksRouter.put('/reorder', validateBody(reorderSchema), async (req, res) => {
       supabase.from('tasks').update({ position: index }).eq('id', id).eq('user_id', userId),
     ),
   );
+
+  // Order is what the overlay renders top to bottom, so this changes the image.
+  scheduleRender({ userId, trigger: 'task.updated', label: 'Reordered the list', source: 'web' });
 
   res.json({ ok: true, count: ids.length });
 });
